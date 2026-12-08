@@ -36,8 +36,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("InvoiceRenamer")
 
-APP_TITLE = "Invoice Renamer v6.0 — أداة إعادة تسمية الفواتير الإلكترونية"
-FOOTER_TEXT = "Invoice Renamer v6.0 | Release Date: December 4, 2026 | Copyright © mostafaadel"
+APP_TITLE = "Invoice Renamer v7.0 — أداة إعادة تسمية الفواتير الإلكترونية"
+FOOTER_TEXT = "Invoice Renamer v7.0 | Release Date: December 8, 2026 | Copyright © mostafaadel"
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -62,6 +62,15 @@ WPARAM_T = ctypes.c_size_t
 LPARAM_T = ctypes.c_ssize_t
 HWND_T = ctypes.c_void_p
 HDROP_T = ctypes.c_void_p
+
+# Pre-compiled Regex Patterns for Fast Parsing & Cleaning
+_RE_INVALID_FILENAME_CHARS = re.compile(r'[\\/*?:"<>|]')
+_RE_WHITESPACE_COLLAPSE = re.compile(r"\s+")
+_RE_HEADER_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*-\s*\(")
+_RE_DASH_OPEN_PAREN = re.compile(r"\s*-\s*\(")
+_RE_TRAILING_PDF = re.compile(r"\.pdf$", re.IGNORECASE)
+_RE_UNDEFINED_PARTY = re.compile(r"^undefined(?:\s+(.+))?$", re.IGNORECASE)
+_RE_REG_PREFIX = re.compile(r"^[A-Za-z0-9_-]+\s+(.+)$")
 
 
 # ==============================================================================
@@ -940,6 +949,7 @@ class InvoiceRenamerApp:
     def _collect_pdf_paths(self, entries):
         """Recursively scan folders and filter files strictly for .pdf (case-insensitive)."""
         pdf_paths = []
+        append_pdf = pdf_paths.append
         for raw in entries or []:
             if not raw:
                 continue
@@ -949,12 +959,13 @@ class InvoiceRenamerApp:
                     continue
                 if os.path.isfile(clean):
                     if clean.lower().endswith(".pdf"):
-                        pdf_paths.append(clean)
+                        append_pdf(clean)
                 elif os.path.isdir(clean):
                     for root_dir, _dirs, files in os.walk(clean):
+                        join_path = os.path.join
                         for fn in files:
                             if fn.lower().endswith(".pdf"):
-                                pdf_paths.append(os.path.join(root_dir, fn))
+                                append_pdf(join_path(root_dir, fn))
             except Exception as exc:
                 logger.warning("Skipping invalid dropped entry %r: %s", raw, exc)
         return pdf_paths
@@ -1193,20 +1204,102 @@ class InvoiceRenamerApp:
     # --------------------------------------------------------------------------
     @staticmethod
     def clean_filename(name):
-        return re.sub(r'[\\/*?:"<>|]', "-", name).strip()
+        return _RE_WHITESPACE_COLLAPSE.sub(" ", _RE_INVALID_FILENAME_CHARS.sub("-", name)).strip()
+
+    @staticmethod
+    def _extract_balanced_blocks(text, start_pos, expected_count=4):
+        """
+        Extract balanced parenthesized blocks starting at `start_pos` (index of first '(').
+        Supports nested parentheses inside party names (e.g., '(352256648 فيرست (اون لاين))').
+        """
+        blocks = []
+        n = len(text)
+        idx = start_pos
+
+        while idx < n and len(blocks) < expected_count:
+            if text[idx] != "(":
+                return None
+            depth = 1
+            content_start = idx + 1
+            pos = content_start
+            while pos < n and depth > 0:
+                ch = text[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        blocks.append(text[content_start:pos])
+                        pos += 1
+                        break
+                pos += 1
+
+            if depth != 0:
+                return None
+
+            if len(blocks) < expected_count:
+                sep_match = _RE_DASH_OPEN_PAREN.match(text, pos)
+                if not sep_match:
+                    return None
+                idx = sep_match.end() - 1
+            else:
+                idx = pos
+
+        trailing = text[idx:].strip()
+        if trailing and trailing != "-":
+            return None
+        return blocks
+
+    @staticmethod
+    def _extract_party_name(raw_party):
+        """
+        Clean and normalize party text (seller/buyer):
+        - Strips outer/extra whitespace.
+        - Handles 'undefined <descriptor>' by discarding 'undefined' and keeping descriptor.
+        - Strips leading registration ID (numeric or alphanumeric/foreign like GB364877743)
+          while preserving nested parentheses inside the name.
+        """
+        cleaned = _RE_WHITESPACE_COLLAPSE.sub(" ", raw_party).strip()
+        if not cleaned:
+            return ""
+
+        undef_match = _RE_UNDEFINED_PARTY.match(cleaned)
+        if undef_match:
+            descriptor = (undef_match.group(1) or "").strip()
+            return descriptor
+
+        reg_match = _RE_REG_PREFIX.match(cleaned)
+        if reg_match:
+            return reg_match.group(1).strip()
+
+        return cleaned
 
     def parse_invoice_name(self, filename):
-        pattern = (
-            r"^(\d{4}-\d{2}-\d{2})\s*-\s*\(([^)]+)\)\s*-\s*"
-            r"\(\d+\s+([^)]+)\)\s*-\s*\(\d+\s+([^)]+)\)\s*-\s*\(([^)]+)\)\.pdf$"
-        )
-        match = re.match(pattern, filename, re.IGNORECASE)
-        if not match:
+        stem = _RE_TRAILING_PDF.sub("", filename).strip()
+        header_match = _RE_HEADER_PREFIX.match(stem)
+        if not header_match:
             return None
 
-        date_str, inv_num, seller, buyer, doc_type = match.groups()
+        date_str = header_match.group(1)
+        blocks = self._extract_balanced_blocks(stem, header_match.end() - 1, expected_count=4)
+        if not blocks or len(blocks) != 4:
+            return None
 
-        if "اشعار دائن" in doc_type:
+        inv_num_raw, seller_raw, buyer_raw, doc_type_raw = blocks
+        inv_num = _RE_WHITESPACE_COLLAPSE.sub(" ", inv_num_raw).strip()
+        doc_type = _RE_WHITESPACE_COLLAPSE.sub(" ", doc_type_raw).strip()
+
+        if not inv_num:
+            return None
+
+        seller = self._extract_party_name(seller_raw)
+        buyer = self._extract_party_name(buyer_raw)
+        if not seller or not buyer:
+            return None
+
+        if "فاتورة استيراد" in doc_type:
+            doc_label = "فاتورة استيراد"
+        elif "اشعار دائن" in doc_type:
             doc_label = "اشعار دائن"
         elif "اشعار مدين" in doc_type:
             doc_label = "اشعار مدين"
@@ -1217,8 +1310,8 @@ class InvoiceRenamerApp:
         formatted_date = f"{dt.day}-{dt.month}-{dt.year}"
 
         new_name = (
-            f"{doc_label} {seller.strip()} الي {buyer.strip()} "
-            f"بتاريخ {formatted_date} رقم {inv_num.strip()}.pdf"
+            f"{doc_label} {seller} الي {buyer} "
+            f"بتاريخ {formatted_date} رقم {inv_num}.pdf"
         )
         return self.clean_filename(new_name)
 
@@ -1230,36 +1323,48 @@ class InvoiceRenamerApp:
     def add_files(self, file_paths):
         """Deduplicate, validate, and insert PDF files into the preview list safely."""
         added_count = 0
+        queued_set = self._queued_paths_norm
+        items_list = self.queue_items
+        tree_insert = self.tree.insert
+        icon_pdf = self.icons.get("pdf_badge", size=16)
+        icon_warn = self.icons.get("status_warning", size=16)
+        parse_fn = self.parse_invoice_name
+        path_abs = os.path.abspath
+        path_isfile = os.path.isfile
+        path_normcase = os.path.normcase
+        path_dirname = os.path.dirname
+        path_basename = os.path.basename
+
         for raw_path in file_paths or []:
             if not raw_path:
                 continue
             try:
-                clean_path = os.path.abspath(str(raw_path).strip().strip('"'))
+                clean_path = path_abs(str(raw_path).strip().strip('"'))
                 if not clean_path.lower().endswith(".pdf"):
                     continue
-                if not os.path.isfile(clean_path):
+                if not path_isfile(clean_path):
                     continue
 
-                norm_key = os.path.normcase(clean_path)
-                if norm_key in self._queued_paths_norm:
+                norm_key = path_normcase(clean_path)
+                if norm_key in queued_set:
                     continue
 
-                folder = os.path.dirname(clean_path)
-                old_name = os.path.basename(clean_path)
-                new_name = self.parse_invoice_name(old_name)
+                folder = path_dirname(clean_path)
+                old_name = path_basename(clean_path)
+                new_name = parse_fn(old_name)
 
-                self._queued_paths_norm.add(norm_key)
+                queued_set.add(norm_key)
 
                 if new_name:
-                    item_id = self.tree.insert(
+                    item_id = tree_insert(
                         "",
                         tk.END,
                         text="  PDF",
-                        image=self.icons.get("pdf_badge", size=16),
+                        image=icon_pdf,
                         values=(new_name, old_name, "جاهز للتسمية"),
                         tags=("ready",),
                     )
-                    self.queue_items.append({
+                    items_list.append({
                         "path": clean_path,
                         "norm_key": norm_key,
                         "folder": folder,
@@ -1270,15 +1375,15 @@ class InvoiceRenamerApp:
                         "item_id": item_id,
                     })
                 else:
-                    item_id = self.tree.insert(
+                    item_id = tree_insert(
                         "",
                         tk.END,
                         text="  PDF",
-                        image=self.icons.get("status_warning", size=16),
+                        image=icon_warn,
                         values=("--- لا يطابق الصيغة القياسية ---", old_name, "تخطي"),
                         tags=("skip",),
                     )
-                    self.queue_items.append({
+                    items_list.append({
                         "path": clean_path,
                         "norm_key": norm_key,
                         "folder": folder,
@@ -1316,8 +1421,9 @@ class InvoiceRenamerApp:
     def clear_list(self):
         self.queue_items.clear()
         self._queued_paths_norm.clear()
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+        children = self.tree.get_children()
+        if children:
+            self.tree.delete(*children)
         self._update_counter_badge()
         self.status_hint.config(text="تم مسح القائمة.")
 
@@ -1329,39 +1435,49 @@ class InvoiceRenamerApp:
 
         success_count = 0
         errors = []
+        icon_ok = self.icons.get("status_success", size=16)
+        icon_err = self.icons.get("status_error", size=16)
+        path_join = os.path.join
+        path_exists = os.path.exists
+        path_normcase = os.path.normcase
+        path_splitext = os.path.splitext
+        path_basename = os.path.basename
+        os_rename = os.rename
+        tree_item = self.tree.item
 
         for item in ready_items:
             folder = item["folder"]
             old_name = item["old_name"]
             new_name = item["new_name"]
-            old_path = os.path.join(folder, old_name)
-            new_path = os.path.join(folder, new_name)
+            old_path = path_join(folder, old_name)
+            new_path = path_join(folder, new_name)
 
             try:
                 counter = 1
-                base, ext = os.path.splitext(new_name)
-                while os.path.exists(new_path) and os.path.normcase(old_path) != os.path.normcase(new_path):
-                    new_path = os.path.join(folder, f"{base} ({counter}){ext}")
+                base, ext = path_splitext(new_name)
+                norm_old = path_normcase(old_path)
+                while path_exists(new_path) and norm_old != path_normcase(new_path):
+                    new_path = path_join(folder, f"{base} ({counter}){ext}")
                     counter += 1
 
-                final_new_name = os.path.basename(new_path)
-                os.rename(old_path, new_path)
+                final_new_name = path_basename(new_path)
+                os_rename(old_path, new_path)
                 item["status"] = "done"
                 item["path"] = new_path
                 item["old_name"] = final_new_name
                 success_count += 1
-                self.tree.item(
+                tree_item(
                     item["item_id"],
-                    image=self.icons.get("status_success", size=16),
+                    image=icon_ok,
                     values=(final_new_name, old_name, "تمت التسمية ✓"),
                     tags=("done",),
                 )
             except Exception as exc:
                 item["status"] = "error"
                 errors.append(f"{old_name}: {exc}")
-                self.tree.item(
+                tree_item(
                     item["item_id"],
-                    image=self.icons.get("status_error", size=16),
+                    image=icon_err,
                     values=(new_name, old_name, "فشل التنفيذ ✕"),
                     tags=("error",),
                 )
